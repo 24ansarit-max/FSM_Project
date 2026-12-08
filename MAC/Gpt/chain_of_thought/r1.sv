@@ -1,10 +1,10 @@
+
 module parameterized_mac #(
     parameter int DATA_WIDTH = 8,
     parameter int ACC_WIDTH  = (2 * DATA_WIDTH) + 16
 )(
     input  logic                  clk,
     input  logic                  rst,
-
     input  logic                  start,
     input  logic                  clear_acc,
 
@@ -23,14 +23,9 @@ module parameterized_mac #(
     output logic                  saturated
 );
 
-    //============================================================
-    // Parameters
-    //============================================================
     localparam int PROD_WIDTH = 2 * DATA_WIDTH;
 
-    //============================================================
     // Parameter checking
-    //============================================================
     initial begin
         if ((DATA_WIDTH != 8) && (DATA_WIDTH != 16))
             $error("DATA_WIDTH must be 8 or 16");
@@ -39,9 +34,7 @@ module parameterized_mac #(
             $error("ACC_WIDTH must be at least 2*DATA_WIDTH");
     end
 
-    //============================================================
-    // FSM
-    //============================================================
+    // FSM states
     typedef enum logic [2:0] {
         IDLE       = 3'b000,
         LOAD       = 3'b001,
@@ -53,39 +46,27 @@ module parameterized_mac #(
 
     state_t state, next_state;
 
-    //============================================================
     // Input registers
-    //============================================================
     logic [DATA_WIDTH-1:0] A_reg;
     logic [DATA_WIDTH-1:0] B_reg;
 
     logic signed_mode_reg;
     logic last_reg;
 
-    //============================================================
     // Product register
-    //============================================================
     logic [PROD_WIDTH-1:0] product_reg;
 
-    //============================================================
     // Accumulator
-    //============================================================
     logic [ACC_WIDTH-1:0] accumulator;
 
-    //============================================================
     // Extended product
-    //============================================================
     logic [ACC_WIDTH-1:0] product_ext;
 
-    //============================================================
-    // Extended accumulation results
-    //============================================================
+    // Extended sum
     logic [ACC_WIDTH:0] unsigned_sum_ext;
     logic signed [ACC_WIDTH:0] signed_sum_ext;
 
-    //============================================================
     // Saturation limits
-    //============================================================
     localparam logic [ACC_WIDTH-1:0] UNSIGNED_MAX =
         {ACC_WIDTH{1'b1}};
 
@@ -96,20 +77,27 @@ module parameterized_mac #(
         {1'b1, {(ACC_WIDTH-1){1'b0}}};
 
     //============================================================
-    // State register
+    // STATE REGISTER
+    // Only this block assigns state.
     //============================================================
     always_ff @(posedge clk) begin
-        if (rst)
+        if (rst) begin
             state <= IDLE;
-        else
+        end
+        else if (clear_acc &&
+                 (state != IDLE) &&
+                 (state != DONE)) begin
+            state <= LOAD;
+        end
+        else begin
             state <= next_state;
+        end
     end
 
     //============================================================
-    // Next-state logic
+    // NEXT STATE LOGIC
     //============================================================
     always_comb begin
-
         next_state = state;
 
         case (state)
@@ -140,7 +128,6 @@ module parameterized_mac #(
             end
 
             DONE: begin
-                // Permit a new sequence immediately.
                 if (start)
                     next_state = LOAD;
                 else
@@ -152,118 +139,86 @@ module parameterized_mac #(
             end
 
         endcase
-
     end
 
     //============================================================
-    // Combinational datapath
+    // COMBINATIONAL DATAPATH
     //============================================================
     always_comb begin
 
-        // Default assignment
         product_ext = '0;
 
-        // Signed product: sign extend
+        // Signed or unsigned product extension
         if (signed_mode_reg) begin
-
             product_ext =
                 {{(ACC_WIDTH-PROD_WIDTH){
                     product_reg[PROD_WIDTH-1]}},
-                 product_reg};
-
+                  product_reg};
         end
-
-        // Unsigned product: zero extend
         else begin
-
             product_ext =
                 {{(ACC_WIDTH-PROD_WIDTH){1'b0}},
-                 product_reg};
-
+                  product_reg};
         end
 
-        // Unsigned accumulation with extra carry bit
+        // Unsigned addition
         unsigned_sum_ext =
             {1'b0, accumulator} +
             {1'b0, product_ext};
 
-        // Signed accumulation with extra sign bit
+        // Signed addition
         signed_sum_ext =
-            $signed({accumulator[ACC_WIDTH-1],
-                     accumulator}) +
-            $signed({product_ext[ACC_WIDTH-1],
-                     product_ext});
+            $signed({accumulator[ACC_WIDTH-1], accumulator}) +
+            $signed({product_ext[ACC_WIDTH-1], product_ext});
 
     end
 
     //============================================================
-    // Busy generation
+    // BUSY OUTPUT
     //============================================================
     always_comb begin
-
-        busy = 1'b1;
-
-        case (state)
-
-            IDLE: begin
-                busy = 1'b0;
-            end
-
-            DONE: begin
-                busy = 1'b0;
-            end
-
-            default: begin
-                busy = 1'b1;
-            end
-
-        endcase
-
+        busy = (state != IDLE) && (state != DONE);
     end
 
     //============================================================
-    // Datapath and output registers
+    // DATAPATH AND OUTPUT REGISTERS
     //============================================================
     always_ff @(posedge clk) begin
 
         if (rst) begin
 
-            A_reg          <= '0;
-            B_reg          <= '0;
+            A_reg           <= '0;
+            B_reg           <= '0;
 
             signed_mode_reg <= 1'b0;
             last_reg        <= 1'b0;
 
-            product_reg    <= '0;
-            accumulator    <= '0;
+            product_reg     <= '0;
+            accumulator     <= '0;
 
-            acc_out        <= '0;
-            valid_out      <= 1'b0;
-            done           <= 1'b0;
-            overflow       <= 1'b0;
-            saturated      <= 1'b0;
+            acc_out         <= '0;
+            valid_out       <= 1'b0;
+            done            <= 1'b0;
+            overflow        <= 1'b0;
+            saturated       <= 1'b0;
 
         end
-
         else begin
 
-            // Default: one-cycle pulses
+            // Default pulse outputs
             valid_out <= 1'b0;
             done      <= 1'b0;
 
-            //====================================================
-            // Clear accumulator has highest priority
-            //====================================================
+            // Clear accumulator
             if (clear_acc) begin
 
                 accumulator <= '0;
                 overflow    <= 1'b0;
                 saturated   <= 1'b0;
 
-                // Restart input collection when clearing during
-                // an active sequence.
-                if ((state != IDLE) && (state != DONE))
-                    state <= LOAD;
+                // Capture mode if a new sequence starts
+                if (((state == IDLE) || (state == DONE)) && start)
+                    signed_mode_reg <= signed_mode;
 
             end
 
@@ -271,105 +226,64 @@ module parameterized_mac #(
 
                 case (state)
 
-                    //================================================
                     // IDLE
-                    //================================================
                     IDLE: begin
-
                         if (start) begin
-
-                            accumulator <= '0;
-                            overflow    <= 1'b0;
-                            saturated   <= 1'b0;
-
-                            // Capture mode for the whole sequence.
+                            accumulator     <= '0;
+                            overflow        <= 1'b0;
+                            saturated       <= 1'b0;
                             signed_mode_reg <= signed_mode;
-
                         end
-
                     end
 
-                    //================================================
                     // LOAD
-                    //================================================
                     LOAD: begin
-
-                        // If valid_in is low, remain in LOAD.
                         if (valid_in) begin
-
                             A_reg    <= A;
                             B_reg    <= B;
                             last_reg <= last;
-
                         end
-
                     end
 
-                    //================================================
                     // MULTIPLY
-                    //================================================
                     MULTIPLY: begin
-
                         if (signed_mode_reg) begin
-
                             product_reg <=
-                                $signed(A_reg) *
-                                $signed(B_reg);
-
+                                $signed(A_reg) * $signed(B_reg);
                         end
-
                         else begin
-
-                            product_reg <=
-                                A_reg * B_reg;
-
+                            product_reg <= A_reg * B_reg;
                         end
-
                     end
 
-                    //================================================
                     // ACCUMULATE
-                    //================================================
                     ACCUMULATE: begin
-
-                        // The extended sum is evaluated
-                        // combinationally. The actual accumulator
-                        // update is performed in SATURATE after
-                        // checking for overflow.
-
+                        // Sum is calculated combinationally.
                     end
 
-                    //================================================
-                    // SATURATE / OVERFLOW CHECK
-                    //================================================
+                    // SATURATION AND OVERFLOW CHECK
                     SATURATE: begin
 
                         if (signed_mode_reg) begin
 
                             // Positive signed overflow
                             if (signed_sum_ext > SIGNED_MAX) begin
-
                                 accumulator <= SIGNED_MAX;
                                 overflow    <= 1'b1;
                                 saturated   <= 1'b1;
-
                             end
 
                             // Negative signed overflow
                             else if (signed_sum_ext < SIGNED_MIN) begin
-
                                 accumulator <= SIGNED_MIN;
                                 overflow    <= 1'b1;
                                 saturated   <= 1'b1;
-
                             end
 
                             // No signed overflow
                             else begin
-
                                 accumulator <=
                                     signed_sum_ext[ACC_WIDTH-1:0];
-
                             end
 
                         end
@@ -378,55 +292,39 @@ module parameterized_mac #(
 
                             // Unsigned overflow
                             if (unsigned_sum_ext[ACC_WIDTH]) begin
-
                                 accumulator <= UNSIGNED_MAX;
                                 overflow    <= 1'b1;
                                 saturated   <= 1'b1;
-
                             end
 
                             // No unsigned overflow
                             else begin
-
                                 accumulator <=
                                     unsigned_sum_ext[ACC_WIDTH-1:0];
-
                             end
 
                         end
 
                     end
 
-                    //================================================
                     // DONE
-                    //================================================
                     DONE: begin
 
-                        // Return final accumulated value.
                         acc_out   <= accumulator;
                         valid_out <= 1'b1;
                         done      <= 1'b1;
 
-                        // If start is already asserted, the next
-                        // state is LOAD and a new sequence begins
-                        // without an intervening IDLE state.
                         if (start) begin
-
-                            accumulator <= '0;
-                            overflow    <= 1'b0;
-                            saturated   <= 1'b0;
-
+                            accumulator     <= '0;
+                            overflow        <= 1'b0;
+                            saturated       <= 1'b0;
                             signed_mode_reg <= signed_mode;
-
                         end
 
                     end
 
-                    //================================================
-                    // Safety recovery
-                    //================================================
                     default: begin
-                        state <= IDLE;
+                        // No state assignment here.
                     end
 
                 endcase
