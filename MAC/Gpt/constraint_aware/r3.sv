@@ -1,3 +1,4 @@
+
 module parameterized_mac #(
     parameter int DATA_WIDTH = 8,
     parameter int GUARD_BITS = $clog2(DATA_WIDTH),
@@ -23,14 +24,19 @@ module parameterized_mac #(
 );
 
     //============================================================
-    // Widths
+    // Width definitions
     //============================================================
+
     localparam int DSP_OP_WIDTH   = DATA_WIDTH + 1;
     localparam int DSP_PROD_WIDTH = 2 * DSP_OP_WIDTH;
+    localparam int PRODUCT_WIDTH  = 2 * DATA_WIDTH;
+
+    // ACC_WIDTH must be at least 2*DATA_WIDTH.
 
     //============================================================
-    // FSM - one-hot encoding
+    // One-hot FSM
     //============================================================
+
     typedef enum logic [5:0] {
         IDLE       = 6'b000001,
         LOAD       = 6'b000010,
@@ -43,8 +49,9 @@ module parameterized_mac #(
     state_t state, next_state;
 
     //============================================================
-    // Input/control registers
+    // Input registers
     //============================================================
+
     logic signed [DSP_OP_WIDTH-1:0] A_reg;
     logic signed [DSP_OP_WIDTH-1:0] B_reg;
 
@@ -52,26 +59,26 @@ module parameterized_mac #(
     logic last_reg;
 
     //============================================================
-    // DSP multiplier pipeline
+    // DSP multiplier
     //============================================================
+
     (* use_dsp = "yes" *)
     logic signed [DSP_PROD_WIDTH-1:0] product_reg;
 
     //============================================================
-    // Accumulator pipeline
+    // Accumulator
     //============================================================
+
     logic signed [ACC_WIDTH-1:0] accumulator;
 
     logic signed [ACC_WIDTH:0] mac_sum_reg;
 
-    //============================================================
-    // Product extended to accumulator precision
-    //============================================================
     logic signed [ACC_WIDTH:0] product_ext;
 
     //============================================================
     // Saturation limits
     //============================================================
+
     localparam logic signed [ACC_WIDTH-1:0] SIGNED_MAX =
         {1'b0, {(ACC_WIDTH-1){1'b1}}};
 
@@ -83,17 +90,22 @@ module parameterized_mac #(
 
     //============================================================
     // State register
+    // clear_acc also aborts the current MAC sequence.
     //============================================================
+
     always_ff @(posedge clk) begin
-        if (rst)
+
+        if (rst || clear_acc)
             state <= IDLE;
         else
             state <= next_state;
+
     end
 
     //============================================================
     // Next-state logic
     //============================================================
+
     always_comb begin
 
         next_state = state;
@@ -143,24 +155,31 @@ module parameterized_mac #(
     //============================================================
     // Product extension
     //============================================================
+
     always_comb begin
 
         product_ext = '0;
 
         if (signed_mode_reg) begin
 
-            product_ext =
-                $signed(product_reg);
+            // Signed product extension.
+
+            product_ext = {
+                {(ACC_WIDTH+1-PRODUCT_WIDTH){
+                    product_reg[PRODUCT_WIDTH-1]
+                }},
+                product_reg[PRODUCT_WIDTH-1:0]
+            };
 
         end
         else begin
 
-            // Product is non-negative in unsigned mode.
-            product_ext =
-                $signed({
-                    1'b0,
-                    product_reg[DSP_PROD_WIDTH-1:0]
-                });
+            // Unsigned product extension.
+
+            product_ext = {
+                {(ACC_WIDTH+1-PRODUCT_WIDTH){1'b0}},
+                product_reg[PRODUCT_WIDTH-1:0]
+            };
 
         end
 
@@ -169,6 +188,7 @@ module parameterized_mac #(
     //============================================================
     // Registered outputs
     //============================================================
+
     always_ff @(posedge clk) begin
 
         if (rst) begin
@@ -179,9 +199,16 @@ module parameterized_mac #(
             busy      <= 1'b0;
 
         end
+        else if (clear_acc) begin
+
+            acc_out   <= '0;
+            valid_out <= 1'b0;
+            done      <= 1'b0;
+            busy      <= 1'b0;
+
+        end
         else begin
 
-            // Default values for registered pulse outputs.
             done      <= 1'b0;
             valid_out <= 1'b0;
 
@@ -199,10 +226,13 @@ module parameterized_mac #(
                 end
 
                 DONE: begin
+
                     busy      <= 1'b0;
                     done      <= 1'b1;
                     valid_out <= 1'b1;
-                    acc_out   <= accumulator;
+
+                    acc_out <= accumulator;
+
                 end
 
                 default: begin
@@ -218,6 +248,7 @@ module parameterized_mac #(
     //============================================================
     // Datapath registers
     //============================================================
+
     always_ff @(posedge clk) begin
 
         if (rst) begin
@@ -236,15 +267,24 @@ module parameterized_mac #(
             saturated       <= 1'b0;
 
         end
+
         else if (clear_acc) begin
 
-            accumulator <= '0;
-            mac_sum_reg <= '0;
+            A_reg           <= '0;
+            B_reg           <= '0;
 
-            overflow    <= 1'b0;
-            saturated   <= 1'b0;
+            signed_mode_reg <= 1'b0;
+            last_reg        <= 1'b0;
+
+            product_reg     <= '0;
+            accumulator     <= '0;
+            mac_sum_reg     <= '0;
+
+            overflow        <= 1'b0;
+            saturated       <= 1'b0;
 
         end
+
         else begin
 
             case (state)
@@ -252,16 +292,17 @@ module parameterized_mac #(
                 //================================================
                 // IDLE
                 //================================================
+
                 IDLE: begin
 
                     if (start) begin
 
                         accumulator <= '0;
+                        mac_sum_reg <= '0;
 
                         overflow  <= 1'b0;
                         saturated <= 1'b0;
 
-                        // Lock arithmetic mode for sequence.
                         signed_mode_reg <= signed_mode;
 
                     end
@@ -271,19 +312,12 @@ module parameterized_mac #(
                 //================================================
                 // LOAD
                 //================================================
+
                 LOAD: begin
 
                     if (valid_in) begin
 
                         last_reg <= last;
-
-                        // Shared multiplier representation.
-                        //
-                        // Signed: sign extension.
-                        // Unsigned: zero extension.
-                        //
-                        // Both modes therefore use the same
-                        // multiplier hardware.
 
                         if (signed_mode_reg) begin
 
@@ -319,10 +353,8 @@ module parameterized_mac #(
                 //================================================
                 // MULTIPLY
                 //================================================
-                MULTIPLY: begin
 
-                    // Registered multiplier.
-                    // Vivado can infer DSP48E1.
+                MULTIPLY: begin
 
                     product_reg <= A_reg * B_reg;
 
@@ -331,45 +363,65 @@ module parameterized_mac #(
                 //================================================
                 // ACCUMULATE
                 //================================================
+
                 ACCUMULATE: begin
 
-                    // Shared accumulator datapath.
-                    mac_sum_reg <=
-                        $signed({
-                            accumulator[ACC_WIDTH-1],
-                            accumulator
-                        }) +
-                        product_ext;
+                    if (signed_mode_reg) begin
+
+                        // Signed accumulation.
+
+                        mac_sum_reg <=
+                            $signed({
+                                accumulator[ACC_WIDTH-1],
+                                accumulator
+                            }) + product_ext;
+
+                    end
+                    else begin
+
+                        // Unsigned accumulation.
+                        // Zero-extend accumulator instead of
+                        // sign-extending it.
+
+                        mac_sum_reg <=
+                            $signed({
+                                1'b0,
+                                accumulator
+                            }) + product_ext;
+
+                    end
 
                 end
 
                 //================================================
-                // SATURATE / OVERFLOW CHECK
+                // SATURATE
                 //================================================
+
                 SATURATE: begin
 
                     if (signed_mode_reg) begin
 
-                        // Positive signed overflow.
-                        if ((mac_sum_reg[ACC_WIDTH] == 1'b0) &&
-                            (mac_sum_reg[ACC_WIDTH-1] == 1'b1)) begin
+                        // Signed overflow occurs when the two
+                        // extended sign bits are different.
 
-                            accumulator <= SIGNED_MAX;
-                            overflow    <= 1'b1;
-                            saturated   <= 1'b1;
+                        if (mac_sum_reg[ACC_WIDTH] !=
+                            mac_sum_reg[ACC_WIDTH-1]) begin
+
+                            if (mac_sum_reg[ACC_WIDTH] == 1'b0) begin
+
+                                accumulator <= SIGNED_MAX;
+
+                            end
+                            else begin
+
+                                accumulator <= SIGNED_MIN;
+
+                            end
+
+                            overflow  <= 1'b1;
+                            saturated <= 1'b1;
 
                         end
-
-                        // Negative signed overflow.
-                        else if ((mac_sum_reg[ACC_WIDTH] == 1'b1) &&
-                                 (mac_sum_reg[ACC_WIDTH-1] == 1'b0)) begin
-
-                            accumulator <= SIGNED_MIN;
-                            overflow    <= 1'b1;
-                            saturated   <= 1'b1;
-
-                        end
-
                         else begin
 
                             accumulator <=
@@ -380,11 +432,12 @@ module parameterized_mac #(
                     end
                     else begin
 
-                        // Extra bit represents unsigned carry-out.
+                        // Unsigned overflow is represented
+                        // by the extra carry bit.
+
                         if (mac_sum_reg[ACC_WIDTH]) begin
 
-                            accumulator <=
-                                $signed(UNSIGNED_MAX);
+                            accumulator <= UNSIGNED_MAX;
 
                             overflow  <= 1'b1;
                             saturated <= 1'b1;
@@ -404,14 +457,13 @@ module parameterized_mac #(
                 //================================================
                 // DONE
                 //================================================
+
                 DONE: begin
 
-                    // Registered output logic handles handshake.
-
-                    // Support a new sequence immediately.
                     if (start) begin
 
                         accumulator <= '0;
+                        mac_sum_reg <= '0;
 
                         overflow  <= 1'b0;
                         saturated <= 1'b0;
@@ -423,12 +475,14 @@ module parameterized_mac #(
                 end
 
                 //================================================
-                // Safety recovery
+                // Default recovery
                 //================================================
+
                 default: begin
 
                     A_reg           <= '0;
                     B_reg           <= '0;
+
                     product_reg     <= '0;
                     mac_sum_reg     <= '0;
                     accumulator     <= '0;
